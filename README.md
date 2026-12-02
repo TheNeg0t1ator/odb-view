@@ -3,6 +3,8 @@
 A small ODB++ viewer (Python + PySide6) built for one job: **find a component or net
 fast, on either side of the board, and flip the board when you need to.**
 
+There is also a much faster **C++ / OpenGL version** in [cpp/](cpp/README.md).
+
 ## Run
 
 ```powershell
