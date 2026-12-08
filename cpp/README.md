@@ -21,8 +21,32 @@ powershell -ExecutionPolicy Bypass -File cpp\build.ps1
 .\cpp\build\odbview.exe --bench "C:\path\to\board.tgz"     # frame timings only
 ```
 
-`odbview-cli dump` and `odbview --shots` reveal names / save images. They exist for
+`odbview-cli dump`, `odbview-cli trace` and `odbview --shots` reveal names / save images. They exist for
 tests on synthetic boards; do not share their output for real boards.
+
+## Select and follow copper
+
+| Action | What it does |
+|---|---|
+| **S**: Select tool (default), click copper | Shows the net name and marks the copper joined to it on that layer (yellow). Vias are not followed and the view does not move |
+| **P**: Path tool, click copper | The **Selection** panel lists the pins it reaches and the layers on the way |
+| double-click with the Path tool | Highlight the whole net on all layers (hatched on hidden layers) |
+| click a row in the panel, or **N** / **Shift+N** | Follow the route to that pin. Each via is numbered, e.g. `1: TOP > SIG3` |
+| **G**: Large nets (off by default) | Off: clicking GND and the like marks only the clicked item. On: both tools work on them too; the view still stays where it is |
+| **Esc** | Clear |
+
+A net is "large" when it is called GND, AGND, DGND, PGND, SGND, VSS or GROUND, has
+GND/VSS in its name and more than 50 pins, or has more than 300 pins. Finding a large
+net through the search box always shows all of it.
+
+Where things overlap, a click picks pads and traces first, then parts, then copper
+areas. Only visible layers can be clicked, but routes run through hidden layers too.
+
+The route is the one with the fewest pieces of copper, not the shortest in mm. Inside
+a named net only that net's copper is used. Copper without a net name is followed by
+geometry alone. Routes stop at components: they do not continue through a resistor.
+
+`odbview-cli check <board> --trace` follows every net and prints counts only.
 
 ## How it draws
 
@@ -42,5 +66,5 @@ tests on synthetic boards; do not share their output for real boards.
 ## Tests
 
 `python -m pytest -q` compares the C++ loader with the Python loader on synthetic
-boards and checks that `check` leaks nothing (skipped when the CLI is not built).
+boards, tests the routes, and checks that `check` leaks nothing (skipped when the CLI is not built).
 The renderer itself has no automated tests.

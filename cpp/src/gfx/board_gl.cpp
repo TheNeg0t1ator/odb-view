@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <map>
 
 using namespace odb;
 
@@ -152,7 +153,7 @@ void BoardGL::setJob(Job *job) {
     layers.assign(n, {});
     profileBuilt_ = false;
     hl_ = {};
-    hlActive_ = hlDirty_ = false;
+    hlActive_ = hlDim_ = hlDirty_ = false;
     droppedNegatives = 0;
     update();
 }
@@ -185,12 +186,14 @@ void BoardGL::buildLayerNow(int i) {
 void BoardGL::setHighlight(const Highlight &h) {
     hl_ = h;
     hlActive_ = hlDirty_ = true;
+    hlDim_ = !h.bodies.empty() || !h.discs.empty() ||
+             std::any_of(h.features.begin(), h.features.end(), [](const auto &v) { return !v.empty(); });
     update();
 }
 
 void BoardGL::clearHighlight() {
     hl_ = {};
-    hlActive_ = false;
+    hlActive_ = hlDim_ = false;
     hlDirty_ = true;
     update();
 }
@@ -226,6 +229,12 @@ void BoardGL::buildHighlightNow() {
         }
     }
     body.runs.push_back(std::move(r));
+    std::map<int, std::vector<int>> selected;
+    for (auto [l, f] : hl_.selected) selected[l].push_back(f);
+    for (auto &[l, list] : selected) {
+        LayerGeom g = buildLayer(*job_, job_->step.layers[l].data, &list, true);
+        for (RunGeom &q : g.runs) body.runs.push_back(std::move(q));
+    }
     hlVisible_ = uploadLayer(vis);
     hlHidden_ = uploadLayer(hid);
     hlBodies_ = uploadLayer(body);
@@ -351,7 +360,7 @@ void BoardGL::paintGL() {
         for (int i = 0; i < int(layers.size()); ++i)
             if (layers[i].visible) order.push_back(i);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return layers[a].z < layers[b].z; });
-        float dim = hlActive_ ? 0.3f : 1.f;
+        float dim = hlDim_ ? 0.3f : 1.f;
         for (int i : order) {
             if (!built_[i]) buildLayerNow(i);
             if (gpu_[i].empty()) continue;
@@ -435,6 +444,19 @@ void BoardGL::drawOverlay() {  // labels and crosshair in screen space (never mi
         p.drawText(QRectF(s.x() - 100, s.y() - px, 200, 2 * px), Qt::AlignCenter, QString::fromStdString(c.refdes));
     }
     p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(QColor(255, 60, 60), 2));
+    font.setPixelSize(12);
+    font.setBold(true);
+    p.setFont(font);
+    for (const auto &[pos, text] : hl_.labels) {  // route: ring on the via, text beside it
+        QPointF s = toScreen(pos.x(), pos.y());
+        p.setPen(QPen(QColor(255, 140, 0), 2));
+        p.drawEllipse(s, 9, 9);
+        QRectF box = p.fontMetrics().boundingRect(text).translated(int(s.x()) + 14, int(s.y()) - 8);
+        p.fillRect(box.adjusted(-3, -1, 3, 1), QColor(20, 20, 20, 220));
+        p.setPen(QColor(255, 190, 90));
+        p.drawText(box, Qt::AlignCenter, text);
+    }
     p.setPen(QPen(QColor(255, 60, 60), 2));
     for (const QPointF &m : hl_.markers) {
         QPointF s = toScreen(m.x(), m.y());

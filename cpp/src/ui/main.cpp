@@ -88,6 +88,27 @@ static int shots(MainWindow &w, const QString &path, const QString &dir) {
     w.applyPreset("all");
     w.fit();
     save("5_all");
+    w.clearHighlight();
+    w.applyPreset("top");
+    w.fit();
+    w.queryAt(22, 16);  // DATA trace
+    save("6_trace");
+    w.queryAt(29, 16.1);  // DATA_R, top layer only
+    save("6b_layer");
+    w.queryAt(10.8, 30);  // GND pad, large nets off
+    save("6c_gnd");
+    w.setTool(MainWindow::Tool::Path);
+    w.selectAt(10.8, 30);  // still only the pad
+    save("6d_gnd_path");
+    w.setLargeNets(true);
+    w.selectAt(10.8, 30);  // all of GND, same view
+    save("6e_gnd_all");
+    w.setLargeNets(false);
+    w.selectAt(29, 16.1);  // DATA_R: via, inner layer, via, bottom
+    save("7_net");
+    w.followNext(-1);
+    save("8_route");
+    w.grab().save(dir + "/9_window.png");  // docks
     std::printf("GL: %s errors: %s\n", qPrintable(w.view()->glInfo()),
                 w.view()->glError().isEmpty() ? "none" : qPrintable(w.view()->glError()));
     return 0;

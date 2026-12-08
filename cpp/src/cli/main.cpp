@@ -1,6 +1,9 @@
 // odbview-cli: console tools.
-//   odbview-cli check <board> [--step S]   anonymised load report (safe to share)
+//   odbview-cli check <board> [--step S] [--trace]   anonymised load report (safe to share);
+//                                          --trace also follows every net through the copper
 //   odbview-cli dump  <board>              JSON dump for parity tests (contains names!)
+//   odbview-cli trace <board> <refdes> <pin> [--layer]   routes from one pin as JSON (contains names!);
+//                                          --layer stays on the pad's own layer
 //   odbview-cli lzw   <in> <out>           compress a file with Unix compress (tests)
 
 #include <chrono>
@@ -12,6 +15,7 @@
 #include <sstream>
 
 #include "../core/archive.hpp"
+#include "../core/connect.hpp"
 #include "../core/loader.hpp"
 #include "../core/parsers.hpp"
 #include "../core/util.hpp"
@@ -42,8 +46,48 @@ static std::string fmt(double v, int prec = 2) {
     return b;
 }
 
+// Follows every named net from its first pad. Counts and timings only.
+static void checkTrace(Job &job, std::ostream &o) {
+    using Clock = std::chrono::steady_clock;
+    auto secs = [](Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); };
+    auto t0 = Clock::now();
+    Connectivity con(job);
+    long nets = 0, whole = 0, pins = 0, reached = 0, noStart = 0, nodes = 0, fids = 0;
+    double worst = 0;
+    for (const Net &n : job.step.nets) {
+        if (n.pins.empty() || upper(n.name) == "$NONE$") continue;
+        int l = -1, f = -1;
+        for (auto [ci, pi] : n.pins)
+            for (auto [a, b] : job.step.components[ci].pins[pi].fids)
+                if (l < 0 && con.traceable(a)) {
+                    l = a;
+                    f = b;
+                }
+        if (l < 0) {
+            ++noStart;
+            continue;
+        }
+        auto t = Clock::now();
+        Trace tr = con.trace(l, f);
+        worst = std::max(worst, secs(t));
+        long r = 0;
+        for (auto &p : tr.pins) r += p.node >= 0;
+        ++nets;
+        whole += r == long(tr.pins.size());
+        pins += long(tr.pins.size());
+        reached += r;
+        for (auto &k : tr.nodes) nodes += con.namedNet(k.layer, k.feature) >= 0;
+        for (auto &sb : n.subnets)
+            for (auto [a, b] : sb.fids) fids += con.traceable(a);
+    }
+    o << "\ncopper tracing: " << nets << " nets followed, " << whole << " with every pin reached\n  pins reached "
+      << reached << " of " << pins << ", copper/drill features reached " << nodes << " of " << fids
+      << "\n  nets without a start pad " << noStart << ", total " << fmt(secs(t0)) << " s, slowest net " << fmt(worst)
+      << " s\n";
+}
+
 // Anonymised: only counts, timings, fixed warning codes and record keywords.
-static int check(const std::string &path, const std::string &stepName) {
+static int check(const std::string &path, const std::string &stepName, bool trace) {
     std::ostringstream o;
     o << "ODB-view (C++) check report (anonymised - contains no names, values or coordinates)\n";
     auto t0 = std::chrono::steady_clock::now();
@@ -142,6 +186,7 @@ static int check(const std::string &path, const std::string &stepName) {
     counter(o, job->diag.unknown);
     o << "warnings:\n";
     counter(o, job->diag.warnings);
+    if (trace) checkTrace(*job, o);
     o << "\nRESULT: OK\n";
     std::cout << o.str();
     return 0;
@@ -201,6 +246,37 @@ static int dump(const std::string &path) {
     return 0;
 }
 
+static int trace(const std::string &path, const std::string &ref, const std::string &pin, bool sameLayer) {
+    auto job = loadJob(path);
+    Step &s = job->step;
+    Connectivity con(*job);
+    for (auto &c : s.components)
+        for (auto &p : c.pins) {
+            if (c.refdes != ref || p.name != pin) continue;
+            for (auto [l, f] : p.fids) {
+                if (!con.traceable(l)) continue;
+                Trace t = con.trace(l, f, sameLayer);
+                std::cout << "{\"net\":" << (t.net < 0 ? "null" : js(s.nets[t.net].name))
+                          << ",\"features\":" << t.nodes.size() << ",\"pins\":[";
+                for (size_t i = 0; i < t.pins.size(); ++i) {
+                    const Component &pc = s.components[t.pins[i].comp];
+                    Route r = con.route(t, t.pins[i].node);
+                    std::cout << (i ? "," : "") << "{\"pin\":" << js(pc.refdes + "." + pc.pins[t.pins[i].pin].name)
+                              << ",\"reached\":" << (t.pins[i].node >= 0 ? "true" : "false") << ",\"layers\":[";
+                    for (size_t k = 0; k < r.layers.size(); ++k)
+                        std::cout << (k ? "," : "") << js(s.layers[r.layers[k]].key());
+                    std::cout << "],\"vias\":[";
+                    for (size_t k = 0; k < r.vias.size(); ++k)
+                        std::cout << (k ? "," : "") << "[" << r.vias[k].x << "," << r.vias[k].y << "]";
+                    std::cout << "]}";
+                }
+                std::cout << "]}\n";
+                return 0;
+            }
+        }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     std::vector<std::string> a(argv + 1, argv + argc);
     try {
@@ -208,8 +284,9 @@ int main(int argc, char **argv) {
             std::string step;
             for (size_t i = 2; i + 1 < a.size(); ++i)
                 if (a[i] == "--step") step = a[i + 1];
-            return check(a[1], step);
+            return check(a[1], step, std::find(a.begin(), a.end(), "--trace") != a.end());
         }
+        if (a.size() >= 4 && a[0] == "trace") return trace(a[1], a[2], a[3], a.back() == "--layer");
         if (a.size() >= 2 && a[0] == "dump") return dump(a[1]);
         if (a.size() >= 3 && a[0] == "lzw") {
             std::ifstream in(a[1], std::ios::binary);
@@ -221,6 +298,6 @@ int main(int argc, char **argv) {
         std::cerr << "error (details withheld)\n";
         return 2;
     }
-    std::cerr << "usage: odbview-cli check <board> [--step S] | dump <board> | lzw <in> <out>\n";
+    std::cerr << "usage: odbview-cli check <board> [--step S] [--trace] | dump <board> | trace <board> <refdes> <pin> | lzw <in> <out>\n";
     return 2;
 }

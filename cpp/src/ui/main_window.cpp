@@ -1,6 +1,7 @@
 #include "main_window.hpp"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QColorDialog>
 #include <QDockWidget>
@@ -131,6 +132,37 @@ MainWindow::MainWindow() {
         view_->update();
     });
 
+    // connections dock: where the selected copper goes
+    auto *cw = new QWidget;
+    auto *cl = new QVBoxLayout(cw);
+    netLabel_ = new QLabel;  // the net name, large and copyable
+    netLabel_->setTextFormat(Qt::PlainText);
+    netLabel_->setWordWrap(true);
+    netLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    netLabel_->setStyleSheet("font-size:17px;font-weight:bold");
+    selInfo_ = new QLabel;
+    selInfo_->setWordWrap(true);
+    selInfo_->setTextFormat(Qt::PlainText);
+    pins_ = new QTreeWidget;
+    pins_->setHeaderLabels({"Pin", "Side", "Route"});
+    pins_->setRootIsDecorated(false);
+    pins_->setUniformRowHeights(true);
+    pins_->setColumnWidth(0, 90);
+    pins_->setColumnWidth(1, 45);
+    cl->addWidget(netLabel_);
+    cl->addWidget(selInfo_);
+    cl->addWidget(pins_);
+    auto *d3 = new QDockWidget("Selection");
+    d3->setWidget(cw);
+    addDockWidget(Qt::RightDockWidgetArea, d3);
+    connect(pins_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *it, QTreeWidgetItem *) {
+        if (!updating_ && it) followPin(pins_->indexOfTopLevelItem(it));
+    });
+    // a click on the row that is already current shows its route again
+    connect(pins_, &QTreeWidget::itemClicked, this,
+            [this](QTreeWidgetItem *it) { followPin(pins_->indexOfTopLevelItem(it)); });
+    setSelection(-1, -1);
+
     coord_ = new QLabel;
     coord_->setMinimumWidth(230);
     sideLabel_ = new QLabel;
@@ -175,7 +207,28 @@ void MainWindow::buildActions() {
     act("Top", "T", [this] { setSide("top"); });
     act("Bottom", "B", [this] { setSide("bottom"); });
     tb->addSeparator();
+    auto *tools = new QActionGroup(this);
+    auto toggle = [&](const QString &text, const QString &key, const QString &tip, QActionGroup *g, auto fn) {
+        auto *a = new QAction(text, this);
+        a->setCheckable(true);
+        a->setShortcut(QKeySequence(key));
+        a->setToolTip(tip + " (" + key + ")");
+        if (g) g->addAction(a);
+        connect(a, &QAction::triggered, this, fn);
+        tb->addAction(a);
+        return a;
+    };
+    selectAct_ = toggle("Select", "S", "Click a pad, trace or area: net name and the copper joined to it on that layer",
+                        tools, [this] { setTool(Tool::Select); });
+    pathAct_ = toggle("Path", "P", "Click a pad or trace: find the routes to other pins, through vias", tools,
+                      [this] { setTool(Tool::Path); });
+    largeAct_ = toggle("Large nets", "G", "Let clicks follow and highlight all of GND and other very large nets", nullptr,
+                       [this](bool on) { setLargeNets(on); });
+    selectAct_->setChecked(true);
+    tb->addSeparator();
     act("Clear", "Esc", [this] { clearHighlight(); });
+    act("Next pin", "N", [this] { followNext(1); });
+    act("Previous pin", "Shift+N", [this] { followNext(-1); }, false);
     act("mm/inch", "U", [this] {
         inch_ = !inch_;
         QSettings("odbview", "odbview-cpp").setValue("inch", inch_);
@@ -222,6 +275,8 @@ bool MainWindow::openPath(const QString &path, const QString &step, bool quiet) 
     QSettings("odbview", "odbview-cpp").setValue("last_dir", QFileInfo(path).absolutePath());
     index_.reset();
     hits_.clear();
+    setSelection(-1, -1);
+    con_.reset();
     view_->setJob(job.get());  // before the old job is destroyed
     job_ = std::move(job);
     const Step &s = job_->step;
@@ -249,6 +304,7 @@ bool MainWindow::openPath(const QString &path, const QString &step, bool quiet) 
     stepAction_->setVisible(job_->stepNames.size() > 1);
 
     index_ = std::make_unique<SearchIndex>(s);
+    con_ = std::make_unique<Connectivity>(*job_);
     refreshSearch();
     board_ = s.bbox();
     setSide("top", &DEFAULT_TYPES);
@@ -389,12 +445,14 @@ bool MainWindow::eventFilter(QObject *o, QEvent *e) {
 
 // ------------------------------------------------------------------- highlight
 void MainWindow::clearHighlight() {
+    setSelection(-1, -1);
     view_->clearHighlight();
     statusBar()->clearMessage();
 }
 
 void MainWindow::showComponent(int ci) {
     const Component &c = job_->step.components[ci];
+    setSelection(-1, -1);
     if (c.side != side_) setSide(c.side);
     Highlight h;
     h.features.resize(job_->step.layers.size());
@@ -412,9 +470,17 @@ void MainWindow::showComponent(int ci) {
                                  .arg(c.pins.size()));
 }
 
-void MainWindow::showNet(int ni) {
+void MainWindow::showNet(int ni, bool zoom) {
     const Net &n = job_->step.nets[ni];
+    if (trace_.nodes.empty() || trace_.net != ni || selScope_ != Scope::All) {  // came from the search: routes start at the first pad
+        std::pair<int, int> start = {-1, -1};
+        for (auto [ci, pi] : n.pins)
+            for (auto f : job_->step.components[ci].pins[pi].fids)
+                if (start.first < 0 && con_->traceable(f.first)) start = f;
+        setSelection(start.first, start.second);
+    }
     Highlight h;
+    if (selLayer_ >= 0) h.selected = {{selLayer_, selFeature_}};
     h.features.resize(job_->step.layers.size());
     std::array<double, 4> r = {1e300, 1e300, -1e300, -1e300}, b;
     auto add = [&](const std::array<double, 4> &q) {
@@ -438,7 +504,7 @@ void MainWindow::showNet(int ni) {
     }
     if (r[0] <= r[2]) {
         if (std::max(r[2] - r[0], r[3] - r[1]) < 3) h.markers = {QPointF((r[0] + r[2]) / 2, (r[1] + r[3]) / 2)};
-        view_->fitRect(r[0], r[1], r[2], r[3], 0.12, 4);
+        if (zoom) view_->fitRect(r[0], r[1], r[2], r[3], 0.12, 4);
     }
     view_->setHighlight(h);
     statusBar()->showMessage(QString("Net %1: %2 pins (%3)  %4%5")
@@ -448,7 +514,142 @@ void MainWindow::showNet(int ni) {
                                       n.pins.size() > 12 ? "…" : ""));
 }
 
+// All copper reached from the selection (used when it has no named net).
+void MainWindow::showConnected() {
+    Highlight h;
+    h.features.resize(job_->step.layers.size());
+    h.selected = {{selLayer_, selFeature_}};
+    for (const TraceNode &n : trace_.nodes) h.features[n.layer].push_back(n.feature);
+    view_->setHighlight(h);
+    statusBar()->showMessage(QString("No net name: %1 connected copper features, %2 pins")
+                                 .arg(trace_.nodes.size())
+                                 .arg(trace_.pins.size()));
+}
+
+// --------------------------------------------------------- selection and routes
+void MainWindow::setTool(Tool t) {
+    tool_ = t;
+    (t == Tool::Select ? selectAct_ : pathAct_)->setChecked(true);
+    if (selLayer_ >= 0) pickFeature(selLayer_, selFeature_);
+    else statusBar()->showMessage(t == Tool::Select ? "Select tool: click copper to see its net"
+                                                    : "Path tool: click copper to find routes to other pins");
+}
+
+void MainWindow::setLargeNets(bool on) {
+    largeNets_ = on;
+    largeAct_->setChecked(on);
+    if (selLayer_ >= 0 && con_->largeNet(con_->namedNet(selLayer_, selFeature_))) pickFeature(selLayer_, selFeature_);
+}
+
+// Never moves the view.
+void MainWindow::pickFeature(int layer, int feature) {
+    int ni = con_->namedNet(layer, feature);
+    bool held = con_->largeNet(ni) && !largeNets_;
+    setSelection(layer, feature, held ? Scope::One : tool_ == Tool::Select ? Scope::Layer : Scope::All);
+    Highlight h;
+    if (selScope_ == Scope::Layer)
+        for (const TraceNode &n : trace_.nodes) h.selected.push_back({n.layer, n.feature});
+    else
+        h.selected = {{layer, feature}};
+    view_->setHighlight(h);
+    QString hint;
+    if (held) hint = "  - large net, only this item is shown (G shows more)";
+    else if (tool_ == Tool::Path && con_->traceable(layer)) hint = "  - double-click to highlight everything connected";
+    statusBar()->showMessage(featureText(layer, feature) + hint);
+}
+
+void MainWindow::setSelection(int layer, int feature, Scope scope) {
+    if (layer >= 0 && layer == selLayer_ && feature == selFeature_ && scope == selScope_) return;  // double-click
+    selScope_ = scope;
+    selLayer_ = layer;
+    selFeature_ = feature;
+    trace_ = {};
+    updating_ = true;
+    pins_->clear();
+    if (layer < 0) {
+        netLabel_->clear();
+        selInfo_->setText("Select (S): click a pad, trace or area for its net.\nPath (P): click to find routes to other pins.");
+    } else {
+        int ni = con_->namedNet(layer, feature);
+        netLabel_->setText(ni >= 0 ? qs(job_->step.nets[ni].name) : QString("no net"));
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        if (scope != Scope::One) trace_ = con_->trace(layer, feature, scope == Scope::Layer);
+        QApplication::restoreOverrideCursor();
+        QList<QTreeWidgetItem *> rows;
+        int reached = 0;
+        for (const TracePin &p : trace_.pins) {
+            const Component &c = job_->step.components[p.comp];
+            QString route = "no copper route";
+            if (p.node == 0) route = "selected";
+            else if (p.node > 0) route = routeText(con_->route(trace_, p.node));
+            reached += p.node >= 0;
+            auto *it = new QTreeWidgetItem({qs(c.refdes + "." + c.pins[p.pin].name), c.sideTag(), route});
+            it->setForeground(1, QColor(c.side == "top" ? "#c08a1a" : "#2f81f7"));
+            it->setToolTip(2, route);
+            rows << it;
+        }
+        pins_->addTopLevelItems(rows);
+        QString note;
+        if (!con_->traceable(layer)) note = "Not a copper layer, nothing to follow.";
+        else if (scope == Scope::One)
+            note = QString("Large net (%1 pins): not followed. Turn on Large nets (G) if you need it.").arg(job_->step.nets[ni].pins.size());
+        else if (scope == Scope::Layer)
+            note = QString("%1 pins joined on this layer, vias not followed.").arg(reached);
+        else
+            note = QString("%1 of %2 pins reached through copper. Click one to follow it (N = next).").arg(reached).arg(trace_.pins.size());
+        selInfo_->setText(featureText(layer, feature) + "\n" + note);
+    }
+    updating_ = false;
+}
+
+QString MainWindow::routeText(const Route &r) const {
+    QStringList names;
+    for (int l : r.layers) names << qs(job_->step.layers[l].name);
+    QString t = names.join(" > ");
+    if (!r.vias.empty()) t += QString("  (%1 via%2)").arg(r.vias.size()).arg(r.vias.size() > 1 ? "s" : "");
+    return t;
+}
+
+void MainWindow::followNext(int delta) {
+    int n = pins_->topLevelItemCount();
+    if (!n) return;
+    int c = pins_->indexOfTopLevelItem(pins_->currentItem());
+    c = c < 0 ? (delta > 0 ? 0 : n - 1) : (c + delta + n) % n;
+    pins_->setCurrentItem(pins_->topLevelItem(c));
+}
+
+void MainWindow::followPin(int row) {
+    if (row < 0 || row >= int(trace_.pins.size())) return;
+    const TracePin &tp = trace_.pins[row];
+    const Component &c = job_->step.components[tp.comp];
+    const Pin &pin = c.pins[tp.pin];
+    Route r = con_->route(trace_, tp.node);
+    Highlight h;
+    h.features.resize(job_->step.layers.size());
+    h.selected = {{selLayer_, selFeature_}};
+    h.markers = {QPointF(pin.x, pin.y)};
+    std::array<double, 4> box = {pin.x, pin.y, pin.x, pin.y}, b;
+    for (auto [l, f] : r.features) {
+        h.features[l].push_back(f);
+        const FeatureFile &ff = job_->step.layers[l].data;
+        // a plane on the route would zoom out to the whole board
+        if (ff.features[f].kind != Kind::Surface && featureBBox(ff, ff.features[f], b))
+            box = {std::min(box[0], b[0]), std::min(box[1], b[1]), std::max(box[2], b[2]), std::max(box[3], b[3])};
+    }
+    for (size_t i = 0; i < r.vias.size(); ++i)
+        h.labels.push_back({QPointF(r.vias[i].x, r.vias[i].y),
+                            QString("%1: %2 > %3").arg(i + 1).arg(qs(job_->step.layers[r.vias[i].from].name),
+                                                                  qs(job_->step.layers[r.vias[i].to].name))});
+    if (tp.node < 0) h.discs.push_back({pin.x, pin.y, double(c.layer)});
+    view_->setHighlight(h);
+    view_->fitRect(box[0], box[1], box[2], box[3], 0.15, 4);
+    statusBar()->showMessage(QString("%1 (%2): %3").arg(qs(c.refdes + "." + pin.name), c.sideTag(),
+                                                       tp.node < 0 ? "same net, but no copper route found" : routeText(r)));
+}
+
 // ----------------------------------------------------------------------- query
+// Pads and traces first, then parts, then copper areas and everything else, so a
+// ground pour does not hide what is on top of it.
 MainWindow::HitResult MainWindow::hitTest(double x, double y) {
     HitResult r;
     if (!job_) return r;
@@ -458,15 +659,40 @@ MainWindow::HitResult MainWindow::hitTest(double x, double y) {
     for (int i = 0; i < int(s.layers.size()); ++i)
         if (view_->layers[i].visible && !s.layers[i].isComponent()) order.push_back(i);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return view_->layers[a].z > view_->layers[b].z; });
-    for (int li : order) {
+
+    // fine: copper pads/lines/arcs; otherwise anything. Topmost feature that is not cut away.
+    auto scan = [&](int li, bool fine, double t) {
         const FeatureFile &ff = s.layers[li].data;
-        for (int f = int(ff.features.size()) - 1; f >= 0; --f)
-            if (!ff.features[f].neg && featureHit(*job_, ff, ff.features[f], x, y, tol)) {
-                r.layer = li;
-                r.feature = f;
-                return r;
+        std::vector<int> cand;
+        con_->grid(li).query({x - t, y - t, x + t, y + t}, [&](int f) { cand.push_back(f); });
+        std::sort(cand.rbegin(), cand.rend());
+        int best = -1;
+        for (int f : cand) {
+            const Feature &q = ff.features[f];
+            if (q.neg) {
+                if (featureHit(*job_, ff, q, x, y, 0)) break;
+                continue;
             }
-    }
+            if (fine && q.kind != Kind::Pad && q.kind != Kind::Line && q.kind != Kind::Arc) continue;
+            if (!featureHit(*job_, ff, q, x, y, t)) continue;
+            if (!fine || q.kind == Kind::Pad) return f;  // a pad wins over the trace that ends on it
+            if (best < 0) best = f;
+        }
+        return best;
+    };
+    auto pick = [&](auto &&want, bool fine, double t) {
+        for (int li : order) {
+            if (!want(s.layers[li])) continue;
+            int f = scan(li, fine, t);
+            if (f < 0) continue;
+            r.layer = li;
+            r.feature = f;
+            return true;
+        }
+        return false;
+    };
+    auto copper = [](const Layer &l) { return l.isCopper(); };
+    if (pick(copper, true, 0) || pick(copper, true, tol)) return r;
     double best = 1e300;
     for (int i = 0; i < int(s.components.size()); ++i) {
         const Component &c = s.components[i];
@@ -478,7 +704,30 @@ MainWindow::HitResult MainWindow::hitTest(double x, double y) {
             r.comp = i;
         }
     }
+    if (r.comp >= 0 || pick(copper, false, 0)) return r;
+    pick([](const Layer &) { return true; }, false, tol);
     return r;
+}
+
+QString MainWindow::featureText(int layer, int feature) const {
+    const Layer &l = job_->step.layers[layer];
+    const Feature &f = l.data.features[feature];
+    static const char *kinds[] = {"pad", "trace", "arc", "surface", "text", "?"};
+    QStringList parts = {"Layer " + qs(l.name), kinds[int(f.kind)]};
+    if (f.sym >= 0 && f.sym < int(l.data.symbols.size())) {
+        const SymbolSpec &sp = l.data.symbols[f.sym];
+        parts.last() += " " + qs(sp.name);
+        if (f.kind == Kind::Line || f.kind == Kind::Arc) parts << "width " + fmt(sp.lineWidth());
+    }
+    int ni = con_->namedNet(layer, feature);
+    parts << (ni >= 0 ? "net " + qs(job_->step.nets[ni].name) : QString("no net"));
+    auto pp = job_->step.padPin.find(fidKey(layer, feature));
+    if (pp != job_->step.padPin.end()) {
+        const Component &c = job_->step.components[pp->second.first];
+        for (const Pin &p : c.pins)
+            if (p.index == pp->second.second) parts << qs(c.refdes + "." + p.name);
+    }
+    return parts.join("  ·  ");
 }
 
 void MainWindow::queryAt(double x, double y) {
@@ -493,29 +742,17 @@ void MainWindow::queryAt(double x, double y) {
         statusBar()->showMessage(QString("X %1  Y %2: nothing here").arg(fmt(x), fmt(y)));
         return;
     }
-    const Layer &l = job_->step.layers[h.layer];
-    const Feature &f = l.data.features[h.feature];
-    static const char *kinds[] = {"pad", "line", "arc", "surface", "text", "?"};
-    QStringList parts = {"Layer " + qs(l.name), kinds[int(f.kind)]};
-    if (f.sym >= 0 && f.sym < int(l.data.symbols.size())) parts.last() += " " + qs(l.data.symbols[f.sym].name);
-    int ni = h.feature < int(l.featureNet.size()) ? l.featureNet[h.feature] : -1;
-    if (ni >= 0) parts << "net " + qs(job_->step.nets[ni].name);
-    auto pp = job_->step.padPin.find(fidKey(h.layer, h.feature));
-    if (pp != job_->step.padPin.end()) {
-        const Component &c = job_->step.components[pp->second.first];
-        for (const Pin &p : c.pins)
-            if (p.index == pp->second.second) parts << qs(c.refdes + "." + p.name);
-    }
-    statusBar()->showMessage(parts.join("  ·  ") + (ni >= 0 ? "  - double-click to highlight net" : ""));
+    pickFeature(h.layer, h.feature);
 }
 
 void MainWindow::selectAt(double x, double y) {
     HitResult h = hitTest(x, y);
     if (h.comp >= 0) return showComponent(h.comp);
     if (h.layer < 0) return;
-    const Layer &l = job_->step.layers[h.layer];
-    int ni = h.feature < int(l.featureNet.size()) ? l.featureNet[h.feature] : -1;
-    if (ni >= 0 && upper(job_->step.nets[ni].name) != "$NONE$") return showNet(ni);
-    auto pp = job_->step.padPin.find(fidKey(h.layer, h.feature));
-    if (pp != job_->step.padPin.end()) showComponent(pp->second.first);
+    pickFeature(h.layer, h.feature);
+    int ni = con_->namedNet(h.layer, h.feature);
+    bool large = con_->largeNet(ni);
+    if (tool_ == Tool::Select || (large && !largeNets_)) return;
+    if (ni >= 0) showNet(ni, !large);  // a large net covers the board: keep the view
+    else if (con_->traceable(h.layer)) showConnected();
 }

@@ -9,6 +9,7 @@
 #include <memory>
 #include <set>
 
+#include "core/connect.hpp"
 #include "core/search.hpp"
 #include "gfx/board_gl.hpp"
 
@@ -24,8 +25,14 @@ public:
     bool searchAndGo(const QString &query);  // activate the first hit
     void clearHighlight();
     void applyPreset(const std::string &name);
-    void queryAt(double x, double y);
-    void selectAt(double x, double y);
+    enum class Tool { Select, Path };
+    void setTool(Tool t);        // Select: copper on one layer; Path: routes through vias
+    void setLargeNets(bool on);  // may a click show all of GND and the like?
+    void queryAt(double x, double y);   // click
+    void selectAt(double x, double y);  // double-click: component, or the whole net (Path tool)
+    void followPin(int row);            // show the route to a pin of the connections list
+    void followNext(int delta);
+    int connectionCount() const { return int(trace_.pins.size()); }
 
     BoardGL *view() { return view_; }
     odb::Job *job() { return job_.get(); }
@@ -49,12 +56,25 @@ private:
     void refreshSearch();
     void activateItem(QTreeWidgetItem *);
     void showComponent(int ci);
-    void showNet(int ni);
+    void showNet(int ni, bool zoom = true);
+    void showConnected();
+    enum class Scope { One, Layer, All };       // how far the copper is followed
+    void setSelection(int layer, int feature, Scope scope = Scope::All);  // -1: none
+    void pickFeature(int layer, int feature);   // select with the current tool
+    QString featureText(int layer, int feature) const;
+    QString routeText(const odb::Route &r) const;
     HitResult hitTest(double x, double y);
     QString fmt(double v) const;
 
     std::unique_ptr<odb::Job> job_;
     std::unique_ptr<odb::SearchIndex> index_;
+    std::unique_ptr<odb::Connectivity> con_;
+    odb::Trace trace_;
+    int selLayer_ = -1, selFeature_ = -1;
+    Scope selScope_ = Scope::All;
+    Tool tool_ = Tool::Select;
+    bool largeNets_ = false;
+    QAction *selectAct_ = nullptr, *pathAct_ = nullptr, *largeAct_ = nullptr;
     std::vector<odb::Hit> hits_;
     std::array<double, 4> board_{};
     std::string side_ = "top";
@@ -63,8 +83,8 @@ private:
 
     BoardGL *view_;
     QLineEdit *edit_;
-    QTreeWidget *results_, *tree_;
-    QLabel *info_, *coord_, *sideLabel_;
+    QTreeWidget *results_, *tree_, *pins_;
+    QLabel *netLabel_, *selInfo_, *info_, *coord_, *sideLabel_;
     QComboBox *steps_;
     QAction *stepAction_ = nullptr;
     QTimer debounce_;

@@ -25,6 +25,8 @@ struct Highlight {
     std::vector<int> bodies;                 // component indices (outline)
     std::vector<std::array<double, 3>> discs;  // x, y, component layer (pins without pad link)
     std::vector<QPointF> markers;            // crosshair positions, mm
+    std::vector<std::pair<int, int>> selected;         // (layer, feature), drawn in yellow
+    std::vector<std::pair<QPointF, QString>> labels;   // numbered layer changes of a route
 };
 
 class BoardGL : public QOpenGLWidget, protected QOpenGLExtraFunctions {
@@ -96,7 +98,7 @@ private:
     GpuLayer profile_;
     GpuLayer hlVisible_, hlHidden_, hlBodies_;
     Highlight hl_;
-    bool hlActive_ = false, hlDirty_ = false, profileBuilt_ = false;
+    bool hlActive_ = false, hlDim_ = false, hlDirty_ = false, profileBuilt_ = false;
     std::vector<char> hlVis_;  // layer visibility the highlight was built for
 
     QOpenGLShaderProgram padP_, lineP_, flatP_, compP_;

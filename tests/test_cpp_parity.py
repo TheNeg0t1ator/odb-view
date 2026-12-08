@@ -62,6 +62,40 @@ def test_loader_parity(tmp_path, units, compress, ext):
     assert cc["fid_total"] == py.step.fid_total and cc["fid_unresolved"] == py.step.fid_unresolved == 0
 
 
+def trace(path, ref, pin, *opts):
+    out = subprocess.run([str(CLI), "trace", str(path), ref, pin, *opts], capture_output=True, text=True, check=True).stdout
+    t = json.loads(out)
+    return t, {p["pin"]: p for p in t["pins"]}
+
+
+@pytest.mark.parametrize("units", ["mm", "inch"])
+def test_trace_routes(tmp_path, units):
+    job = build_job(tmp_path / "j", units=units).job_dir
+    # via, inner layer, via, bottom
+    t, pins = trace(job, "R2", "2")
+    assert t["net"] == "DATA_R" and pins["R4.1"]["layers"] == ["top", "sig3", "bottom"]
+    vias = pins["R4.1"]["vias"]
+    assert [[round(v, 3) for v in xy] for xy in vias] == [[28, 18], [14, 12]]
+    # same net from the other end
+    assert trace(job, "R4", "1")[1]["R2.2"]["layers"] == ["bottom", "sig3", "top"]
+    # line + arc on one layer
+    assert trace(job, "R3", "1")[1]["J1.3"]["layers"] == ["top"]
+    # through the ground plane to the other side
+    _, gnd = trace(job, "C1", "2")
+    assert len(gnd) == 7 and all(p["reached"] for p in gnd.values())
+    assert gnd["U2.4"]["layers"] == ["top", "gnd", "bottom"]
+    # VCC pins are in one net but not routed together: must not be reported as reached
+    _, vcc = trace(job, "U1", "8")
+    assert [k for k, p in vcc.items() if p["reached"]] == ["U1.8"] and len(vcc) == 5
+    # one layer only: stops at the via, lists no pins from elsewhere
+    t, pins = trace(job, "R2", "2", "--layer")
+    assert t["net"] == "DATA_R" and list(pins) == ["R2.2"] and t["features"] == 3  # pad, line, via pad
+    assert set(trace(job, "U1", "1", "--layer")[1]) == {"U1.1", "R1.1"}
+    # no net: plated pin crosses the plane through a clearance and must not join it
+    t, pins = trace(job, "J1", "4")
+    assert t["net"] is None and list(pins) == ["J1.4"] and t["features"] == 4
+
+
 def test_cpp_lzw_matches_python(tmp_path):
     data = ("P 1.0 2.0 0 P 0 0;0\n" * 20000).encode() + bytes(range(256)) * 300
     src, dst = tmp_path / "in.bin", tmp_path / "out.Z"
@@ -74,7 +108,7 @@ def test_cpp_check_is_anonymous(tmp_path):
     m = build_job(tmp_path / "ZQXDIR", units="inch", prefix="ZQX", job_name="ZQXJOB", compress_layers=("top",))
     tgz = write_archive(m.job_dir, tmp_path / "ZQXCUSTOMER.tgz")
     for target in (m.job_dir, tgz):
-        r = subprocess.run([str(CLI), "check", str(target)], capture_output=True, text=True)
+        r = subprocess.run([str(CLI), "check", str(target), "--trace"], capture_output=True, text=True)
         assert r.returncode == 0, r.stdout
         out = r.stdout
         assert "RESULT: OK" in out and "ZQX" not in out.upper() and str(tmp_path) not in out
@@ -82,6 +116,7 @@ def test_cpp_check_is_anonymous(tmp_path):
             assert name not in out.lower()
         assert not re.search(r"\d+\.\d{3,}", out)
         assert "components: top 12, bottom 8" in out and "0 unresolved" in out
+        assert "12 nets followed, 11 with every pin reached" in out
     bad = tmp_path / "ZQXBROKEN.tgz"
     bad.write_bytes(b"not an archive ZQX")
     r = subprocess.run([str(CLI), "check", str(bad)], capture_output=True, text=True)

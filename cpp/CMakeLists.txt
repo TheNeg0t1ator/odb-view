@@ -16,6 +16,7 @@ add_library(odbcore STATIC
   src/core/parsers.cpp
   src/core/loader.cpp
   src/core/search.cpp
+  src/core/connect.cpp
 )
 target_include_directories(odbcore PUBLIC src)
 target_link_libraries(odbcore PUBLIC ZLIB::ZLIB Threads::Threads)
