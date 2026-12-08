@@ -1,10 +1,12 @@
 # Build ODB-view (C++) with the Qt 6 MinGW toolchain.
-#   .\build.ps1            configure + build (Release) + deploy Qt DLLs next to the exe
+#   .\build.ps1            configure + build (Release) + deploy Qt DLLs + run the tests
 #   .\build.ps1 -Clean     wipe the build folder first
-#   .\build.ps1 -CliOnly   build only the console tool (no Qt needed)
+#   .\build.ps1 -CliOnly   build only the console tools and tests (no Qt needed)
+#   .\build.ps1 -NoTest    skip the tests
 param(
     [switch]$Clean,
     [switch]$CliOnly,
+    [switch]$NoTest,
     [string]$QtDir = "$env:USERPROFILE\Qt\6.12.1\mingw_64",
     [string]$MinGW = "$env:USERPROFILE\Qt\Tools\mingw1510_64"
 )
@@ -36,3 +38,7 @@ if (-not $CliOnly) {
     Write-Host "Built: $build\odbview.exe"
 }
 Write-Host "Built: $build\odbview-cli.exe"
+if (-not $NoTest) {
+    & "$build\odbview-tests.exe"
+    if ($LASTEXITCODE) { throw 'tests failed' }
+}

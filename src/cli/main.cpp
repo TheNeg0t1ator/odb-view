@@ -1,10 +1,9 @@
 // odbview-cli: console tools.
 //   odbview-cli check <board> [--step S] [--trace]   anonymised load report (safe to share);
 //                                          --trace also follows every net through the copper
-//   odbview-cli dump  <board>              JSON dump for parity tests (contains names!)
 //   odbview-cli trace <board> <refdes> <pin> [--layer]   routes from one pin as JSON (contains names!);
 //                                          --layer stays on the pad's own layer
-//   odbview-cli lzw   <in> <out>           compress a file with Unix compress (tests)
+//   odbview-cli synth <out.tgz|out.zip|folder> [--inch] [--compress]   write a synthetic demo board
 
 #include <chrono>
 #include <cstdio>
@@ -19,6 +18,7 @@
 #include "../core/loader.hpp"
 #include "../core/parsers.hpp"
 #include "../core/util.hpp"
+#include "../synth/synth.hpp"
 
 using namespace odb;
 
@@ -202,50 +202,6 @@ static std::string js(const std::string &s) {
     return r + "\"";
 }
 
-static int dump(const std::string &path) {
-    auto job = loadJob(path);
-    Step &s = job->step;
-    for (auto &l : s.layers) job->ensureFeatures(l);
-    std::ostringstream o;
-    o.precision(9);
-    o << "{\"layers\":[";
-    for (size_t i = 0; i < s.layers.size(); ++i) {
-        auto &l = s.layers[i];
-        long k[6] = {};
-        for (auto &f : l.data.features) k[int(f.kind)]++;
-        o << (i ? "," : "") << "{\"name\":" << js(l.key()) << ",\"side\":" << js(l.side) << ",\"P\":" << k[0]
-          << ",\"L\":" << k[1] << ",\"A\":" << k[2] << ",\"S\":" << k[3] << ",\"T\":" << k[4] << ",\"X\":" << k[5]
-          << ",\"pad_xy_sum\":";
-        double sum = 0;
-        for (auto &f : l.data.features)
-            if (f.kind == Kind::Pad) sum += f.x + f.y;
-        o << sum << "}";
-    }
-    o << "],\"components\":[";
-    for (size_t i = 0; i < s.components.size(); ++i) {
-        auto &c = s.components[i];
-        o << (i ? "," : "") << "{\"refdes\":" << js(c.refdes) << ",\"side\":" << js(c.side) << ",\"x\":" << c.x
-          << ",\"y\":" << c.y << ",\"xf\":[" << (c.xfMirror ? "true" : "false") << "," << (c.xfCw ? "true" : "false")
-          << "],\"pins\":[";
-        for (size_t p = 0; p < c.pins.size(); ++p)
-            o << (p ? "," : "") << "[" << js(c.pins[p].name) << "," << c.pins[p].x << "," << c.pins[p].y << ","
-              << c.pins[p].net << "," << c.pins[p].fids.size() << "]";
-        o << "]}";
-    }
-    o << "],\"nets\":[";
-    for (size_t i = 0; i < s.nets.size(); ++i) {
-        auto &n = s.nets[i];
-        size_t fids = 0;
-        for (auto &sb : n.subnets) fids += sb.fids.size();
-        o << (i ? "," : "") << "{\"name\":" << js(n.name) << ",\"pins\":" << n.pins.size()
-          << ",\"subnets\":" << n.subnets.size() << ",\"fids\":" << fids << "}";
-    }
-    o << "],\"fid_total\":" << s.fidTotal << ",\"fid_unresolved\":" << s.fidUnresolved
-      << ",\"user_symbols\":" << job->userSymbols.size() << "}\n";
-    std::cout << o.str();
-    return 0;
-}
-
 static int trace(const std::string &path, const std::string &ref, const std::string &pin, bool sameLayer) {
     auto job = loadJob(path);
     Step &s = job->step;
@@ -287,17 +243,17 @@ int main(int argc, char **argv) {
             return check(a[1], step, std::find(a.begin(), a.end(), "--trace") != a.end());
         }
         if (a.size() >= 4 && a[0] == "trace") return trace(a[1], a[2], a[3], a.back() == "--layer");
-        if (a.size() >= 2 && a[0] == "dump") return dump(a[1]);
-        if (a.size() >= 3 && a[0] == "lzw") {
-            std::ifstream in(a[1], std::ios::binary);
-            std::string data((std::istreambuf_iterator<char>(in)), {});
-            std::ofstream(a[2], std::ios::binary) << lzwCompress(data);
+        if (a.size() >= 2 && a[0] == "synth") {
+            auto has = [&](const char *f) { return std::find(a.begin(), a.end(), f) != a.end(); };
+            std::cout << synth::makeDemo(std::filesystem::path(a[1]), has("--inch") ? "inch" : "mm", has("--compress"))
+                             .string()
+                      << "\n";
             return 0;
         }
     } catch (const std::exception &) {
         std::cerr << "error (details withheld)\n";
         return 2;
     }
-    std::cerr << "usage: odbview-cli check <board> [--step S] [--trace] | dump <board> | trace <board> <refdes> <pin> | lzw <in> <out>\n";
+    std::cerr << "usage: odbview-cli check <board> [--step S] [--trace] | trace <board> <refdes> <pin> [--layer] | synth <out> [--inch] [--compress]\n";
     return 2;
 }

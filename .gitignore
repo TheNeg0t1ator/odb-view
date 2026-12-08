@@ -1,11 +1,5 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-.pytest_cache/
-.venv/
+# Build output
 build/
-dist/
 
 # Never commit board data (customer ODB++ jobs are confidential)
 *.tgz

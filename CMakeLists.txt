@@ -27,9 +27,22 @@ if(MINGW)
   set(STATIC_RT -static-libgcc -static-libstdc++ -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic)
 endif()
 
+# --- synthetic boards for tests and demos -----------------------------------
+add_library(odbsynth STATIC src/synth/synth.cpp)
+target_link_libraries(odbsynth PUBLIC odbcore)
+
 # --- console tools: check / dump --------------------------------------------
 add_executable(odbview-cli src/cli/main.cpp)
-target_link_libraries(odbview-cli PRIVATE odbcore ${STATIC_RT})
+target_link_libraries(odbview-cli PRIVATE odbcore odbsynth ${STATIC_RT})
+
+# --- tests: synthetic boards only ------------------------------------------
+add_executable(odbview-tests tests/tests.cpp)
+target_include_directories(odbview-tests PRIVATE src)
+target_link_libraries(odbview-tests PRIVATE odbsynth ${STATIC_RT})
+target_compile_definitions(odbview-tests PRIVATE ODBVIEW_CLI="$<TARGET_FILE:odbview-cli>")
+add_dependencies(odbview-tests odbview-cli)
+enable_testing()
+add_test(NAME odbview-tests COMMAND odbview-tests)
 
 # --- GUI: Qt Widgets + OpenGL ----------------------------------------------
 find_package(Qt6 COMPONENTS Widgets OpenGL OpenGLWidgets QUIET)
